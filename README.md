@@ -44,13 +44,19 @@ Download the archive for your platform from the
 `macos-universal`, `windows-x64`, `linux-x64` or `linux-arm64` — extract it, and run
 the app. Verify it against `SHA256SUMS.txt` if you like.
 
-The macOS build is ad-hoc signed and **not notarized**, so the first launch is
-blocked; right-click and choose **Open**, or clear the quarantine flag. On Linux,
-join the `dialout` group so the app can open the board's serial ports:
+macOS builds after 1.1.0 are notarized by Apple. On first launch macOS asks once
+to confirm you want to open an app downloaded from the internet; click **Open**.
+Version 1.1.0 and earlier are not notarized, so the first launch is blocked;
+right-click and choose **Open**, or clear the quarantine flag:
 
 ```sh
-xattr -dr com.apple.quarantine "HealthyPi Studio.app" # macOS
-sudo usermod -aG dialout "$USER"                      # Linux — log out and back in
+xattr -dr com.apple.quarantine "HealthyPi Studio.app"
+```
+
+On Linux, join the `dialout` group so the app can open the board's serial ports:
+
+```sh
+sudo usermod -aG dialout "$USER"   # log out and back in
 ```
 
 Plug in USB and connect: the board enumerates two serial ports and starts streaming.

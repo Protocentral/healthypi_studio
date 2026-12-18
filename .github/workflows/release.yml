@@ -8,7 +8,7 @@
 #   HealthyPiStudio-linux-x64.zip
 #   HealthyPiStudio-linux-arm64.zip     (Raspberry Pi and other ARM SBCs)
 #   HealthyPiStudio-windows-x64.zip
-#   HealthyPiStudio-macos-universal.zip (Intel + Apple Silicon; ad-hoc signed)
+#   HealthyPiStudio-macos-universal.zip (Intel + Apple Silicon; notarized if a Developer ID certificate is set)
 #   SHA256SUMS.txt
 #
 # Desktop only, and it stays that way: the android/, ios/ and web/ targets were
@@ -222,10 +222,11 @@ jobs:
   # settings on the command line (command-line settings outrank the ones baked
   # into project.pbxproj).
   #
-  # The app is ad-hoc signed: it runs, but it is not notarized, so Gatekeeper
-  # shows "Apple cannot check it for malicious software" on first launch and the
-  # user must right-click → Open (or clear the quarantine bit). Developer ID
-  # signing + notarization is a follow-up.
+  # Release builds are signed with the Developer ID certificate in the
+  # AC_CERTIFICATE secret, notarized by Apple, and stapled before packaging, so
+  # Gatekeeper opens them after the usual "downloaded from the Internet" prompt.
+  # If AC_CERTIFICATE holds no Developer ID Application certificate, the build
+  # falls back to ad-hoc signing and is not notarized.
   #
   # Built as a universal binary (x86_64 + arm64) so a single download runs on
   # both Intel and Apple Silicon Macs. The deployment target is 10.15, so Intel
@@ -233,7 +234,9 @@ jobs:
   macos:
     name: macOS universal
     needs: version
-    runs-on: macos-latest
+    # Intel rather than macos-latest: GitHub's Apple Silicon runners can be too
+    # short on capacity to start a job. The build is universal either way.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -249,6 +252,50 @@ jobs:
       - name: Install build tools (libserialport)
         run: brew install automake libtool
 
+      - name: Import Developer ID certificate
+        id: signing
+        env:
+          AC_CERTIFICATE: ${{ secrets.AC_CERTIFICATE }}
+          AC_CERTIFICATE_PASSWORD: ${{ secrets.AC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$AC_CERTIFICATE" ] || [ -z "$AC_CERTIFICATE_PASSWORD" ] || \
+             [ -z "$APPLE_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ] || \
+             [ -z "$APPLE_TEAM_ID" ]; then
+            echo "::error::Set AC_CERTIFICATE (base64-encoded .p12), AC_CERTIFICATE_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID repository secrets."
+            exit 1
+          fi
+
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          certificate="$RUNNER_TEMP/developer-id.p12"
+          keychain_password="$(openssl rand -hex 32)"
+
+          printf '%s' "$AC_CERTIFICATE" | base64 -D > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" \
+            -P "$AC_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign \
+            -k "$keychain"
+          security set-key-partition-list \
+            -S apple-tool:,apple: \
+            -s \
+            -k "$keychain_password" \
+            "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          rm "$certificate"
+
+          if security find-identity -v -p codesigning "$keychain" \
+            | grep 'Developer ID Application:' >/dev/null; then
+            echo "notarize=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::AC_CERTIFICATE has no Developer ID Application certificate. The macOS build will be ad-hoc signed and NOT notarized."
+            echo "notarize=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Flutter config & deps
         run: |
           flutter config --enable-macos-desktop
@@ -258,6 +305,17 @@ jobs:
         run: |
           # Generate the ephemeral xcconfig / plugin registrant without building.
           flutter build macos --release --config-only
+
+          if [ "$NOTARIZE" = true ]; then
+            signing=(
+              CODE_SIGN_IDENTITY="Developer ID Application"
+              DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
+              ENABLE_HARDENED_RUNTIME=YES
+              OTHER_CODE_SIGN_FLAGS=--timestamp
+            )
+          else
+            signing=(CODE_SIGN_IDENTITY=-)
+          fi
 
           # ARCHS + ONLY_ACTIVE_ARCH=NO force a universal (Intel + Apple Silicon)
           # binary; the pods (libserialport) build both slices from source.
@@ -269,9 +327,47 @@ jobs:
             ARCHS="x86_64 arm64" \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY=- \
+            "${signing[@]}" \
             PROVISIONING_PROFILE_SPECIFIER= \
             build
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARIZE: ${{ steps.signing.outputs.notarize }}
+
+      - name: Sign for notarization
+        if: steps.signing.outputs.notarize == 'true'
+        run: |
+          .github/scripts/sign-macos-app.sh \
+            "$RUNNER_TEMP/dd/Build/Products/Release/HealthyPi Studio.app" \
+            macos/Runner/Release.entitlements \
+            "Developer ID Application"
+
+      - name: Notarize macOS app
+        if: steps.signing.outputs.notarize == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          app="$RUNNER_TEMP/dd/Build/Products/Release/HealthyPi Studio.app"
+          submission="$RUNNER_TEMP/HealthyPiStudio-notarization.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$submission"
+          credentials=(
+            --apple-id "$APPLE_ID"
+            --password "$APPLE_APP_SPECIFIC_PASSWORD"
+            --team-id "$APPLE_TEAM_ID"
+          )
+          result="$RUNNER_TEMP/notarization.json"
+          xcrun notarytool submit "$submission" "${credentials[@]}" \
+            --wait --output-format json | tee "$result"
+          # A rejected app is reported in the status, with the reasons in a log.
+          if [ "$(jq -r .status "$result")" != Accepted ]; then
+            xcrun notarytool log "$(jq -r .id "$result")" "${credentials[@]}" || true
+            echo "::error::Apple did not accept the app for notarization. See the log above."
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
 
       - name: Package
         run: |
@@ -290,7 +386,8 @@ jobs:
               *) echo "::error::macOS binary is missing the $want slice ($archs)"; exit 1 ;;
             esac
           done
-          codesign --verify --strict --verbose=2 "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          # Package only after stapling so the ticket is included with the app.
           # ditto (not zip) preserves app-bundle metadata and symlinks.
           ditto -c -k --sequesterRsrc --keepParent "$app" HealthyPiStudio-macos-universal.zip
 
